@@ -1,0 +1,380 @@
+import { useState, useEffect, useRef } from "react";
+
+const PRIORITIES = { high: { label: "高", color: "#ef4444", bg: "rgba(239,68,68,0.15)" }, medium: { label: "中", color: "#f59e0b", bg: "rgba(245,158,11,0.15)" }, low: { label: "低", color: "#10b981", bg: "rgba(16,185,129,0.15)" } };
+const STORAGE_KEY = "taskflow-v2";
+
+function getDueLabel(dateStr) {
+  if (!dateStr) return null;
+  const today = new Date(); today.setHours(0,0,0,0);
+  const due = new Date(dateStr); due.setHours(0,0,0,0);
+  const diff = Math.round((due - today) / 86400000);
+  if (diff < 0) return { text: `${Math.abs(diff)}日超過`, color: "#ef4444", urgent: true };
+  if (diff === 0) return { text: "今日まで", color: "#f59e0b", urgent: true };
+  if (diff === 1) return { text: "明日まで", color: "#f59e0b", urgent: false };
+  return { text: `${diff}日後`, color: "#94a3b8", urgent: false };
+}
+
+function getTodayStr() { return new Date().toISOString().split("T")[0]; }
+function getTomorrowStr() { const d = new Date(); d.setDate(d.getDate()+1); return d.toISOString().split("T")[0]; }
+
+async function callClaude(systemPrompt, userPrompt) {
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: "claude-sonnet-4-20250514",
+      max_tokens: 1000,
+      system: systemPrompt,
+      mcp_servers: [
+        { type: "url", url: "https://gmail.mcp.claude.com/mcp", name: "gmail" },
+        { type: "url", url: "https://gcal.mcp.claude.com/mcp", name: "gcal" }
+      ],
+      messages: [{ role: "user", content: userPrompt }]
+    })
+  });
+  return res.json();
+}
+
+export default function App() {
+  const [tasks, setTasks] = useState(() => { try { return JSON.parse(localStorage.getItem(STORAGE_KEY)) || []; } catch { return []; } });
+  const [syncing, setSyncing] = useState(false);
+  const [syncLog, setSyncLog] = useState("");
+  const [tab, setTab] = useState("tasks");
+  const [filter, setFilter] = useState({ status: "active", source: "all" });
+  const [notifGranted, setNotifGranted] = useState(typeof Notification !== "undefined" && Notification.permission === "granted");
+  const [showForm, setShowForm] = useState(false);
+  const [form, setForm] = useState({ title: "", priority: "medium", due: "", note: "" });
+  const [lastSync, setLastSync] = useState(null);
+
+  useEffect(() => { localStorage.setItem(STORAGE_KEY, JSON.stringify(tasks)); }, [tasks]);
+
+  // Notification check
+  useEffect(() => {
+    if (!notifGranted) return;
+    const check = () => tasks.filter(t => !t.done && t.due).forEach(t => {
+      const lbl = getDueLabel(t.due);
+      if (lbl?.urgent && !t.notified) {
+        new Notification("📌 TaskFlow アラート", { body: `「${t.title}」は${lbl.text}です！` });
+        setTasks(prev => prev.map(x => x.id === t.id ? { ...x, notified: true } : x));
+      }
+    });
+    check();
+    const iv = setInterval(check, 60000);
+    return () => clearInterval(iv);
+  }, [tasks, notifGranted]);
+
+  const requestNotif = async () => {
+    const r = await Notification.requestPermission();
+    setNotifGranted(r === "granted");
+  };
+
+  const syncFromSources = async () => {
+    setSyncing(true);
+    setSyncLog("Gmail・Calendarに接続中...");
+    try {
+      const systemPrompt = `あなたはタスク管理AIです。GmailとGoogle Calendarのツールを実際に呼び出してデータを取得し、未対応タスクをJSON形式で返してください。
+
+【必ずツールを呼び出すこと】
+1. gmail_search_messagesツールで q="from:ekidsjapan@gmail.com" after:2026/02/01 を検索（必須・最大10件）
+2. gmail_search_messagesツールで q="from:HotConpass" を検索（必須・最大10件）
+3. gmail_search_messagesツールで q="is:unread is:inbox -from:ekidsjapan@gmail.com -from:HotConpass newer_than:7d" を検索（最大5件）
+4. gcal_list_eventsツールで今日から7日以内のイベントを取得
+
+【タスク変換ルール】
+- ekidsjapan@gmail.com のメール → 件名をそのままタスクに。sourceDetailに「ekids」を含める
+- HotConpass のメール → 「[登下校確認] メール件名」というタイトルにする。priority="high"。sourceDetailに「HotConpass」を含める
+- その他未読メール → 要返信・要対応なものだけタスク化
+- カレンダーイベント → source="calendar"
+
+【出力形式】マークダウン不要。純粋なJSONのみ返すこと:
+{
+  "tasks": [
+    {
+      "title": "タスク名",
+      "source": "gmail" または "calendar",
+      "sourceDetail": "件名またはイベント名（ekids/HotConpassを明記）",
+      "priority": "high/medium/low",
+      "due": "YYYY-MM-DD（不明なら空文字）",
+      "note": "メモ"
+    }
+  ]
+}`;
+
+      const today = new Date().toISOString().split("T")[0];
+      const userPrompt = `今日は${today}です。以下の順番でGmailとCalendarを検索し、JSONで返してください。
+
+【必須1】from:ekidsjapan@gmail.com のメールを過去30日以内で検索し、最大10件取得してください。出欠確認・お知らせ等すべて対象です。既読・未返信問わず取得してください。sourceDetailに「ekids」と明記してください。
+
+【必須2】from:HotConpass のメールを過去7日以内で検索し、最大10件取得してください。これらは子どもの塾の登校・下校通知です。メールが来ているものすべてについて「〇〇を確認する」というタイトルのタスクを作成してください。priorityは「high」にしてください。sourceDetailに「HotConpass」と明記してください。
+
+【任意3】上記以外で、過去7日以内に受信した未返信・要対応メールを最大5件取得してください。
+
+【任意4】Google Calendarで今日から7日以内のタスク・イベントを最大10件取得してください。
+
+すべてをまとめてJSONのみで返してください。説明文不要。`;
+
+      setSyncLog("データ取得中...");
+      const data = await callClaude(systemPrompt, userPrompt);
+
+      // Extract text from response
+      const textBlocks = (data.content || []).filter(b => b.type === "text").map(b => b.text).join("\n");
+      
+      setSyncLog("データを解析中...");
+      
+      // Parse JSON - strip markdown code fences and extract JSON robustly
+      let parsed;
+      try {
+        let jsonStr = textBlocks
+          .replace(/```json\s*/gi, "")
+          .replace(/```\s*/g, "")
+          .trim();
+        // Find the outermost { ... } block
+        const start = jsonStr.indexOf("{");
+        const end = jsonStr.lastIndexOf("}");
+        if (start === -1 || end === -1) throw new Error("JSONが見つかりません");
+        jsonStr = jsonStr.slice(start, end + 1);
+        parsed = JSON.parse(jsonStr);
+      } catch (parseErr) {
+        throw new Error("データの解析に失敗しました: " + textBlocks.slice(0, 120));
+      }
+
+      const newTasks = (parsed.tasks || []).map(t => ({
+        id: `sync-${t.source}-${Date.now()}-${Math.random().toString(36).slice(2,7)}`,
+        title: t.title,
+        source: t.source,
+        sourceDetail: t.sourceDetail || "",
+        priority: t.priority || "medium",
+        due: t.due || "",
+        note: t.note || "",
+        done: false,
+        notified: false,
+        createdAt: new Date().toISOString(),
+        autoImported: true
+      }));
+
+      // Remove old auto-imported tasks that aren't done, then add new
+      setTasks(prev => {
+        const manual = prev.filter(t => !t.autoImported || t.done);
+        return [...newTasks, ...manual];
+      });
+
+      setLastSync(new Date());
+      setSyncLog(`✅ 完了：${newTasks.length}件のタスクを取り込みました`);
+    } catch (e) {
+      setSyncLog("❌ エラー: " + e.message);
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const addManualTask = () => {
+    if (!form.title.trim()) return;
+    setTasks(prev => [{ id: `manual-${Date.now()}`, ...form, source: "manual", done: false, notified: false, createdAt: new Date().toISOString(), autoImported: false }, ...prev]);
+    setForm({ title: "", priority: "medium", due: "", note: "" });
+    setShowForm(false);
+  };
+
+  const toggleDone = id => setTasks(prev => prev.map(t => t.id === id ? { ...t, done: !t.done } : t));
+  const deleteTask = id => setTasks(prev => prev.filter(t => t.id !== id));
+
+  const filtered = tasks.filter(t => {
+    if (filter.status === "active" && t.done) return false;
+    if (filter.status === "done" && !t.done) return false;
+    if (filter.source !== "all" && t.source !== filter.source) return false;
+    return true;
+  });
+
+  const total = tasks.length, done = tasks.filter(t => t.done).length;
+  const urgent = tasks.filter(t => !t.done && t.due && getDueLabel(t.due)?.urgent).length;
+  const pct = total ? Math.round(done/total*100) : 0;
+  const gmailCount = tasks.filter(t => t.source === "gmail" && !t.done).length;
+  const calCount = tasks.filter(t => t.source === "calendar" && !t.done).length;
+
+  const sourceIcon = s => s === "gmail" ? "✉️" : s === "calendar" ? "📅" : "✏️";
+  const sourceLabel = s => s === "gmail" ? "Gmail" : s === "calendar" ? "Calendar" : "手動";
+  const sourceBadgeColor = s => s === "gmail" ? { bg: "rgba(234,67,53,0.15)", color: "#ea4335" } : s === "calendar" ? { bg: "rgba(66,133,244,0.15)", color: "#4285f4" } : { bg: "rgba(99,102,241,0.15)", color: "#6366f1" };
+
+  return (
+    <div style={{ minHeight: "100vh", background: "#0f172a", color: "#e2e8f0", fontFamily: "'Inter',sans-serif" }}>
+      {/* Header */}
+      <div style={{ background: "linear-gradient(135deg,#1e293b,#0f172a)", borderBottom: "1px solid #1e293b", padding: "18px 24px" }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
+          <div>
+            <div style={{ fontSize: 22, fontWeight: 700 }}>⚡ TaskFlow</div>
+            <div style={{ fontSize: 11, color: "#64748b", marginTop: 2 }}>Gmail・Calendar 自動連携</div>
+          </div>
+          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+            {!notifGranted && <button onClick={requestNotif} style={{ background: "rgba(245,158,11,0.15)", border: "1px solid #f59e0b", color: "#f59e0b", borderRadius: 8, padding: "6px 10px", fontSize: 11, cursor: "pointer" }}>🔔 通知許可</button>}
+            <button onClick={() => setShowForm(v => !v)} style={{ background: "#1e293b", border: "1px solid #334155", color: "#94a3b8", borderRadius: 9, padding: "7px 14px", fontSize: 13, cursor: "pointer" }}>＋ 手動追加</button>
+          </div>
+        </div>
+
+        {/* Sync button */}
+        <button onClick={syncFromSources} disabled={syncing} style={{ width: "100%", background: syncing ? "#1e293b" : "linear-gradient(135deg,#ea4335,#4285f4)", border: "none", color: "#fff", borderRadius: 10, padding: "12px", fontSize: 14, fontWeight: 700, cursor: syncing ? "not-allowed" : "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 8, transition: "all 0.3s" }}>
+          {syncing ? (
+            <><span style={{ display: "inline-block", animation: "spin 1s linear infinite", fontSize: 16 }}>⟳</span> {syncLog}</>
+          ) : (
+            <><span>✉️</span><span>📅</span> Gmail・Calendarから自動取り込み</>
+          )}
+        </button>
+        {!syncing && syncLog && <div style={{ fontSize: 11, color: syncLog.startsWith("✅") ? "#10b981" : "#ef4444", marginTop: 8, textAlign: "center" }}>{syncLog}</div>}
+        {lastSync && <div style={{ fontSize: 11, color: "#475569", textAlign: "center", marginTop: 4 }}>最終同期: {lastSync.toLocaleTimeString("ja-JP")}</div>}
+      </div>
+
+      {/* Stats */}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(4,1fr)", gap: 10, padding: "16px 24px 0" }}>
+        {[
+          { label: "総タスク", value: total, color: "#6366f1" },
+          { label: "未返信メール", value: gmailCount, color: "#ea4335", icon: "✉️" },
+          { label: "Calタスク", value: calCount, color: "#4285f4", icon: "📅" },
+          { label: "期限注意", value: urgent, color: "#ef4444" },
+        ].map(s => (
+          <div key={s.label} style={{ background: "#1e293b", borderRadius: 12, padding: "12px 14px", border: "1px solid #334155" }}>
+            <div style={{ fontSize: 20, fontWeight: 700, color: s.color }}>{s.value}</div>
+            <div style={{ fontSize: 10, color: "#64748b", marginTop: 2 }}>{s.label}</div>
+          </div>
+        ))}
+      </div>
+
+      {/* Progress */}
+      <div style={{ padding: "10px 24px 0" }}>
+        <div style={{ background: "#1e293b", borderRadius: 99, height: 5, overflow: "hidden" }}>
+          <div style={{ height: "100%", width: pct+"%", background: "linear-gradient(90deg,#ea4335,#4285f4,#10b981)", borderRadius: 99, transition: "width 0.5s" }} />
+        </div>
+        <div style={{ fontSize: 11, color: "#475569", textAlign: "right", marginTop: 4 }}>{pct}% 完了</div>
+      </div>
+
+      {/* Tabs */}
+      <div style={{ display: "flex", padding: "14px 24px 0", borderBottom: "1px solid #1e293b" }}>
+        {["tasks","stats"].map(t => (
+          <button key={t} onClick={() => setTab(t)} style={{ background: "none", border: "none", color: tab===t ? "#6366f1" : "#64748b", fontWeight: tab===t ? 700 : 400, fontSize: 13, padding: "6px 14px", cursor: "pointer", borderBottom: tab===t ? "2px solid #6366f1" : "2px solid transparent" }}>
+            {t === "tasks" ? "📋 タスク" : "📊 統計"}
+          </button>
+        ))}
+      </div>
+
+      {/* CSS for spin animation */}
+      <style>{`@keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }`}</style>
+
+      {tab === "tasks" && (
+        <div style={{ padding: "16px 24px" }}>
+          {/* Manual add form */}
+          {showForm && (
+            <div style={{ background: "#1e293b", border: "1px solid #334155", borderRadius: 14, padding: 18, marginBottom: 16 }}>
+              <div style={{ fontSize: 13, fontWeight: 600, color: "#a5b4fc", marginBottom: 12 }}>手動でタスクを追加</div>
+              <input value={form.title} onChange={e => setForm(f=>({...f,title:e.target.value}))} placeholder="タスク名..." style={{ width:"100%", background:"#0f172a", border:"1px solid #334155", borderRadius:8, padding:"9px 12px", color:"#e2e8f0", fontSize:13, boxSizing:"border-box", marginBottom:10 }} />
+              <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10, marginBottom:10 }}>
+                <select value={form.priority} onChange={e=>setForm(f=>({...f,priority:e.target.value}))} style={{ background:"#0f172a", border:"1px solid #334155", borderRadius:8, padding:"8px 10px", color:"#e2e8f0", fontSize:13 }}>
+                  {Object.entries(PRIORITIES).map(([k,v]) => <option key={k} value={k}>{v.label}優先度</option>)}
+                </select>
+                <input type="date" value={form.due} onChange={e=>setForm(f=>({...f,due:e.target.value}))} style={{ background:"#0f172a", border:"1px solid #334155", borderRadius:8, padding:"8px 10px", color:"#e2e8f0", fontSize:13 }} />
+              </div>
+              <div style={{ display:"flex", gap:6, marginBottom:12 }}>
+                {[["今日",getTodayStr()],["明日",getTomorrowStr()]].map(([l,v]) => (
+                  <button key={l} onClick={()=>setForm(f=>({...f,due:v}))} style={{ background:form.due===v?"#6366f1":"#0f172a", border:"1px solid #334155", color:form.due===v?"#fff":"#94a3b8", borderRadius:6, padding:"3px 12px", fontSize:11, cursor:"pointer" }}>{l}</button>
+                ))}
+              </div>
+              <div style={{ display:"flex", gap:8 }}>
+                <button onClick={addManualTask} style={{ background:"linear-gradient(135deg,#6366f1,#8b5cf6)", border:"none", color:"#fff", borderRadius:8, padding:"8px 18px", fontSize:13, fontWeight:600, cursor:"pointer" }}>追加</button>
+                <button onClick={()=>setShowForm(false)} style={{ background:"none", border:"1px solid #334155", color:"#94a3b8", borderRadius:8, padding:"8px 18px", fontSize:13, cursor:"pointer" }}>キャンセル</button>
+              </div>
+            </div>
+          )}
+
+          {/* Filters */}
+          <div style={{ display:"flex", gap:6, marginBottom:14, flexWrap:"wrap" }}>
+            {["active","done","all"].map(s => (
+              <button key={s} onClick={()=>setFilter(f=>({...f,status:s}))} style={{ background:filter.status===s?"#6366f1":"#1e293b", border:"1px solid "+(filter.status===s?"#6366f1":"#334155"), color:filter.status===s?"#fff":"#94a3b8", borderRadius:8, padding:"4px 12px", fontSize:11, cursor:"pointer" }}>
+                {s==="active"?"進行中":s==="done"?"完了":"全て"}
+              </button>
+            ))}
+            <div style={{ width:1, background:"#334155", margin:"0 2px" }} />
+            {["all","gmail","calendar","manual"].map(s => (
+              <button key={s} onClick={()=>setFilter(f=>({...f,source:s}))} style={{ background:filter.source===s?"#1e3a5f":"#1e293b", border:"1px solid "+(filter.source===s?"#4285f4":"#334155"), color:filter.source===s?"#93c5fd":"#94a3b8", borderRadius:8, padding:"4px 12px", fontSize:11, cursor:"pointer" }}>
+                {s==="all"?"全ソース":s==="gmail"?"✉️ Gmail":s==="calendar"?"📅 Calendar":"✏️ 手動"}
+              </button>
+            ))}
+          </div>
+
+          {/* Empty state */}
+          {filtered.length === 0 && (
+            <div style={{ textAlign:"center", padding:"60px 0", color:"#475569" }}>
+              <div style={{ fontSize:40, marginBottom:12 }}>📭</div>
+              <div style={{ fontSize:14, marginBottom:8 }}>タスクがありません</div>
+              <div style={{ fontSize:12 }}>上の「自動取り込み」ボタンを押してください</div>
+            </div>
+          )}
+
+          {/* Task list */}
+          <div style={{ display:"flex", flexDirection:"column", gap:8 }}>
+            {filtered.map(t => {
+              const p = PRIORITIES[t.priority];
+              const lbl = getDueLabel(t.due);
+              const sc = sourceBadgeColor(t.source);
+              return (
+                <div key={t.id} style={{ background:"#1e293b", border:"1px solid "+(lbl?.urgent&&!t.done?"#ef444440":"#334155"), borderRadius:12, padding:"12px 14px", display:"flex", alignItems:"flex-start", gap:10, opacity:t.done?0.5:1 }}>
+                  <button onClick={()=>toggleDone(t.id)} style={{ width:20, height:20, borderRadius:"50%", border:"2px solid "+(t.done?"#10b981":"#475569"), background:t.done?"#10b981":"none", color:"#fff", fontSize:11, cursor:"pointer", flexShrink:0, marginTop:2, display:"flex", alignItems:"center", justifyContent:"center" }}>
+                    {t.done?"✓":""}
+                  </button>
+                  <div style={{ flex:1, minWidth:0 }}>
+                    <div style={{ display:"flex", alignItems:"center", gap:6, flexWrap:"wrap", marginBottom:3 }}>
+                      <span style={{ fontSize:13, fontWeight:600, textDecoration:t.done?"line-through":"none", color:t.done?"#64748b":"#e2e8f0" }}>{t.title}</span>
+                      <span style={{ fontSize:10, background:sc.bg, color:sc.color, borderRadius:99, padding:"1px 7px", fontWeight:600 }}>{sourceIcon(t)} {sourceLabel(t)}</span>
+                      <span style={{ fontSize:10, background:p.bg, color:p.color, borderRadius:99, padding:"1px 7px", fontWeight:600 }}>{p.label}</span>
+                      {lbl && <span style={{ fontSize:10, color:lbl.color, fontWeight:lbl.urgent?700:400 }}>{lbl.urgent?"⚠ ":""}{lbl.text}</span>}
+                    </div>
+                    {t.sourceDetail && <div style={{ fontSize:11, color:"#64748b" }}>📎 {t.sourceDetail}</div>}
+                    {t.note && <div style={{ fontSize:11, color:"#64748b", marginTop:2 }}>{t.note}</div>}
+                  </div>
+                  <button onClick={()=>deleteTask(t.id)} style={{ background:"none", border:"none", color:"#475569", fontSize:14, cursor:"pointer" }}>✕</button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {tab === "stats" && (
+        <div style={{ padding:"20px 24px", display:"flex", flexDirection:"column", gap:14 }}>
+          {/* Source breakdown */}
+          <div style={{ background:"#1e293b", border:"1px solid #334155", borderRadius:14, padding:18 }}>
+            <div style={{ fontSize:13, fontWeight:600, color:"#a5b4fc", marginBottom:14 }}>ソース別タスク</div>
+            {[["gmail","✉️ Gmail","#ea4335"],["calendar","📅 Calendar","#4285f4"],["manual","✏️ 手動","#6366f1"]].map(([s,l,c]) => {
+              const cnt = tasks.filter(t=>t.source===s).length;
+              const dn = tasks.filter(t=>t.source===s&&t.done).length;
+              return (
+                <div key={s} style={{ marginBottom:12 }}>
+                  <div style={{ display:"flex", justifyContent:"space-between", fontSize:12, marginBottom:4 }}>
+                    <span style={{ color:c }}>{l}</span>
+                    <span style={{ color:"#64748b" }}>{dn}/{cnt}</span>
+                  </div>
+                  <div style={{ background:"#0f172a", borderRadius:99, height:5 }}>
+                    <div style={{ height:"100%", width:(cnt?dn/cnt*100:0)+"%", background:c, borderRadius:99, transition:"width 0.5s" }} />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Urgent tasks */}
+          <div style={{ background:"#1e293b", border:"1px solid #334155", borderRadius:14, padding:18 }}>
+            <div style={{ fontSize:13, fontWeight:600, color:"#a5b4fc", marginBottom:14 }}>⚠ 期限が近いタスク</div>
+            {tasks.filter(t=>!t.done&&t.due&&getDueLabel(t.due)).sort((a,b)=>a.due.localeCompare(b.due)).slice(0,6).map(t => {
+              const lbl = getDueLabel(t.due);
+              return (
+                <div key={t.id} style={{ display:"flex", justifyContent:"space-between", alignItems:"center", padding:"8px 0", borderBottom:"1px solid #1e293b" }}>
+                  <div>
+                    <span style={{ fontSize:11, marginRight:6 }}>{sourceIcon(t.source)}</span>
+                    <span style={{ fontSize:12 }}>{t.title}</span>
+                  </div>
+                  <span style={{ fontSize:11, color:lbl.color, fontWeight:lbl.urgent?700:400 }}>{lbl.text}</span>
+                </div>
+              );
+            })}
+            {tasks.filter(t=>!t.done&&t.due).length===0&&<div style={{ color:"#475569", fontSize:12 }}>期限付きタスクなし</div>}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
